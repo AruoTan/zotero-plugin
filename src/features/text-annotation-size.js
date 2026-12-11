@@ -102,53 +102,129 @@ var ZoteroPluginTextAnnotationSize = (() => {
     return null;
   }
 
+  const STYLE_PROPERTIES = [
+    "fontFamily", "fontSize", "fontWeight", "fontStyle", "fontStretch",
+    "fontVariant", "fontKerning", "lineHeight", "direction",
+    "letterSpacing", "wordSpacing", "tabSize", "textRendering",
+  ];
+
+  function px(value) {
+    return parseFloat(value) || 0;
+  }
+
   function measure(node, scale, annotation, preserveWidth = false) {
     const doc = node.ownerDocument;
     const style = doc.defaultView.getComputedStyle(node);
     const rect = annotation.position.rects[0];
-    const width = (rect[2] - rect[0]) * scale;
+    const rectWidth = rect[2] - rect[0];
+    const width = rectWidth * scale;
     if (!(width > 0) || !node.value.trim()) return null;
     const preview = Array.from(node.parentElement.parentElement.children).find(child =>
       child.classList.contains("zotero-plugin-math-preview")
       && child.getAttribute("data-zotero-plugin-source-id") === annotation.id);
+    // Account for box-sizing padding (and border on native textareas) so
+    // fitting outer bounds never squeezes the inner text area into wrapping.
+    const padX = px(style.paddingLeft) + px(style.paddingRight);
+    const padY = px(style.paddingTop) + px(style.paddingBottom);
+    const borderX = preview ? 0 : px(style.borderLeftWidth) + px(style.borderRightWidth);
+    const borderY = preview ? 0 : px(style.borderTopWidth) + px(style.borderBottomWidth);
+    const insetX = preview || style.boxSizing !== "content-box" ? padX + borderX : 0;
+    const insetY = preview || style.boxSizing !== "content-box" ? padY + borderY : 0;
+    const innerWidth = Math.max(1, width - insetX);
     const probe = preview?.firstElementChild?.cloneNode(true) || doc.createElement("div");
     if (!preview) probe.textContent = node.value;
     probe.style.cssText = `position:absolute;visibility:hidden;pointer-events:none;left:0;top:0;
-      display:inline-block;box-sizing:content-box;width:${preserveWidth ? width + "px" : "max-content"};max-width:${width}px;
+      display:inline-block;box-sizing:content-box;width:${preserveWidth ? innerWidth + "px" : "max-content"};max-width:${innerWidth}px;
       height:auto;min-width:0;min-height:0;margin:0;padding:0;border:0;transform:none;
-      white-space:pre-wrap;overflow-wrap:anywhere;`;
-    for (const property of ["fontFamily", "fontSize", "lineHeight", "direction", "letterSpacing"]) {
-      probe.style[property] = style[property];
+      white-space:pre-wrap;overflow-wrap:${preview ? "anywhere" : style.overflowWrap || "break-word"};
+      word-break:${preview ? "normal" : style.wordBreak || "normal"};`;
+    for (const property of STYLE_PROPERTIES) {
+      if (style[property]) probe.style[property] = style[property];
     }
     doc.body.appendChild(probe);
     try {
       const bounds = probe.getBoundingClientRect();
       if (!(bounds.width > 0 && bounds.height > 0)) return null;
-      // Keep one PDF point of room for fractional glyph metrics at every zoom.
-      const renderedScale = preview ? Math.min(1, bounds.width / Math.max(bounds.width, probe.scrollWidth)) : 1;
-      return { width: preserveWidth ? rect[2] - rect[0]
-        : Math.max(annotation.position.fontSize, bounds.width / scale + 1),
-        height: Math.max(annotation.position.fontSize, bounds.height * renderedScale / scale + 1) };
+      const contentWidth = preserveWidth ? innerWidth
+        : Math.min(innerWidth, Math.max(bounds.width, probe.scrollWidth));
+      const renderedScale = preview ? Math.min(1, contentWidth / Math.max(contentWidth, probe.scrollWidth)) : 1;
+      // Keep both a PDF-point floor and a CSS-pixel floor across zoom levels
+      // without growing wrapped multi-line boxes past their current width.
+      const extraX = Math.max(2.5, 2 / scale);
+      const extraY = Math.max(1, 1 / scale);
+      return {
+        width: preserveWidth ? rectWidth
+          : Math.max(annotation.position.fontSize, Math.min(rectWidth, (contentWidth + insetX) / scale + extraX)),
+        height: Math.max(annotation.position.fontSize, (bounds.height * renderedScale + insetY) / scale + extraY),
+      };
     } finally {
       probe.remove();
     }
   }
 
+  function clearTimer(state, id) {
+    if (state.timers.has(id)) state.window.clearTimeout(state.timers.get(id));
+    state.timers.delete(id);
+  }
+
   function resize(state, id, source, preserveWidth = false) {
-    if (!active(state)) return;
+    if (!active(state)) return false;
     const node = pdfNode(state, id);
-    if (!node || (!source && node.ownerDocument.activeElement === node)) return;
+    if (!node || (!source && node.ownerDocument.activeElement === node)) return false;
     const serialized = state.bridge.get(id, node.ownerDocument);
-    if (!serialized) return;
+    if (!serialized) return false;
     const { annotation, scale } = JSON.parse(serialized);
     const size = source ? {} : measure(node, scale, annotation, preserveWidth);
-    if (!size) return;
-    state.bridge.resize(JSON.stringify({ id, comment: annotation.comment,
+    if (!size) return false;
+    return state.bridge.resize(JSON.stringify({ id, comment: annotation.comment,
       position: JSON.stringify(annotation.position), source, ...size }), node.ownerDocument);
   }
 
+  function ensureSourceHeight(state, id) {
+    if (!active(state)) return false;
+    const node = pdfNode(state, id);
+    if (!node || node.ownerDocument.activeElement !== node) return false;
+    if (!(node.clientHeight > 0 && node.scrollHeight > node.clientHeight + 1)) return false;
+    const serialized = state.bridge.get(id, node.ownerDocument);
+    if (!serialized) return false;
+    const { annotation, scale } = JSON.parse(serialized);
+    const rect = annotation.position.rects[0];
+    const rectWidth = rect[2] - rect[0], rectHeight = rect[3] - rect[1];
+    const style = node.ownerDocument.defaultView.getComputedStyle(node);
+    const borderY = style.boxSizing !== "content-box"
+      ? px(style.borderTopWidth) + px(style.borderBottomWidth) : 0;
+    const height = Math.max(annotation.position.fontSize,
+      (node.scrollHeight + borderY) / scale + Math.max(2, 2 / scale));
+    if (!(height > rectHeight + 0.5)) return false;
+    return state.bridge.resize(JSON.stringify({ id, comment: annotation.comment,
+      position: JSON.stringify(annotation.position), source: false,
+      width: rectWidth, height }), node.ownerDocument);
+  }
+
+  function scheduleSourceFit(state, id) {
+    clearTimer(state, id);
+    // Click-to-focus may fire while a pointer action is still active, or native
+    // source sizing may leave raw TeX taller than the textarea. Re-check after
+    // pointer/React settlement so overflowing lines remain visible while editing.
+    state.timers.set(id, state.window.setTimeout(async () => {
+      state.timers.delete(id);
+      try {
+        const node = pdfNode(state, id);
+        if (!node || node.ownerDocument.activeElement !== node) return;
+        await node.ownerDocument.fonts.ready;
+        if (!active(state) || node.ownerDocument.activeElement !== node) return;
+        if (state.pendingSource.has(id) && resize(state, id, true)) {
+          state.pendingSource.delete(id);
+          await new Promise(resolve => node.ownerDocument.defaultView.requestAnimationFrame(resolve));
+          if (!active(state) || node.ownerDocument.activeElement !== node) return;
+        }
+        ensureSourceHeight(state, id);
+      } catch (error) { report(error); }
+    }, 50));
+  }
+
   function scheduleFit(state, id, preserveWidth = false) {
-    if (state.timers.has(id)) state.window.clearTimeout(state.timers.get(id));
+    clearTimer(state, id);
     // Native input/React updates run before measuring the final MathJax preview.
     state.timers.set(id, state.window.setTimeout(async () => {
       state.timers.delete(id);
@@ -193,10 +269,16 @@ var ZoteroPluginTextAnnotationSize = (() => {
           : node.getAttribute("data-id");
         if (!id) return;
         if (event.type === "focusin") {
-          if (state.timers.has(id)) state.window.clearTimeout(state.timers.get(id));
-          state.timers.delete(id);
-          try { resize(state, id, true); } catch (error) { report(error); }
-        } else scheduleFit(state, id);
+          clearTimer(state, id);
+          let expanded = false;
+          try { expanded = !!resize(state, id, true); } catch (error) { report(error); }
+          if (expanded) state.pendingSource.delete(id);
+          else state.pendingSource.add(id);
+          if (!sidebar) scheduleSourceFit(state, id);
+        } else {
+          state.pendingSource.delete(id);
+          scheduleFit(state, id);
+        }
       };
       for (const type of ["focusin", "focusout"]) doc.addEventListener(type, entry.onEdit, true);
       if (!sidebar) {
@@ -206,6 +288,10 @@ var ZoteroPluginTextAnnotationSize = (() => {
             // source-measured resize, then fit its final rendered height.
             const id = state.bridge.resizing(doc);
             if (id) scheduleFit(state, id, true);
+            else if (doc.activeElement?.matches?.(PDF_SELECTOR)) {
+              const activeId = doc.activeElement.getAttribute("data-id");
+              if (activeId && state.pendingSource.has(activeId)) scheduleSourceFit(state, activeId);
+            }
           } catch (error) { report(error); }
         };
         doc.addEventListener("pointerup", entry.onPointerUp, true);
@@ -223,12 +309,13 @@ var ZoteroPluginTextAnnotationSize = (() => {
     state.window?.removeEventListener("unload", state.onUnload);
     for (const timer of state.timers.values()) state.window.clearTimeout(timer);
     state.timers.clear();
+    state.pendingSource.clear();
     for (const doc of state.documents.keys()) removeDocument(state, doc);
   }
 
   async function attach(reader) {
     if (!session || reader?._type !== "pdf" || READERS.has(reader)) return;
-    const state = { reader, session, closed: false, documents: new Map(), timers: new Map() };
+    const state = { reader, session, closed: false, documents: new Map(), timers: new Map(), pendingSource: new Set() };
     READERS.set(reader, state);
     try {
       await reader._initPromise;

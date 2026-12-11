@@ -28,7 +28,7 @@ async function check(browser) {
         : `<html><head><style>
           .page { position: relative; width: 700px; height: 700px; --scale-factor: 1; }
           .customAnnotationLayer { position: absolute; top: 0; left: 0; }
-          .textAnnotation { position: absolute; border: none; padding: 0; margin: 0; background: transparent; box-sizing: border-box; }
+          .textAnnotation { position: absolute; border: 1px solid transparent; padding: 4px 6px; margin: 0; background: transparent; box-sizing: border-box; }
         </style></head><body><div class="page"><div class="customAnnotationLayer"></div></div></body></html>`,
     }));
     await page.route("**/handwriting.ttf", route => route.fulfill({
@@ -321,6 +321,19 @@ async function check(browser) {
     })));
     assert.ok(sizes[0].width < 400, "formula bounds follow rendered math instead of raw TeX");
     assert.ok(sizes[1].width < 400, "plain handwritten text also fits after editing");
+    const fitCheck = await page.evaluate(() => {
+      const doc = document.querySelector("iframe").contentDocument;
+      const content = doc.querySelector('[data-zotero-plugin-source-id="pdf-math"] > div');
+      const plain = doc.querySelector('textarea[data-id="pdf-plain"]');
+      return {
+        mathScale: new DOMMatrixReadOnly(getComputedStyle(content).transform).a,
+        mathHeight: content.getBoundingClientRect().height,
+        plainOverflow: plain.scrollHeight - plain.clientHeight,
+      };
+    });
+    assert.equal(fitCheck.mathScale, 1, "fitted single-line MathJax does not wrap or shrink");
+    assert.ok(fitCheck.mathHeight < 50, "fitted single-line MathJax stays on one line");
+    assert.ok(fitCheck.plainOverflow <= 2, "fitted single-line plain textarea does not wrap");
     const mathNode = frame.locator('textarea[data-id="pdf-math"]');
     await mathNode.focus();
     assert.ok(await page.evaluate(() => {
@@ -379,12 +392,43 @@ async function check(browser) {
       const rect = annotation.position.rects[0];
       const node = boundsFixture.nodes.get("pdf-math");
       const content = node.ownerDocument.querySelector('[data-zotero-plugin-source-id="pdf-math"] > div');
-      return { width: rect[2] - rect[0], height: rect[3] - rect[1],
+      const css = node.ownerDocument.defaultView.getComputedStyle(node);
+      const padY = (parseFloat(css.paddingTop) || 0) + (parseFloat(css.paddingBottom) || 0);
+      return { width: rect[2] - rect[0], height: rect[3] - rect[1], padY,
         visualHeight: content.getBoundingClientRect().height, source: annotation.comment };
     });
     assert.equal(resized.width, 300, "manual width is retained while removing source-only blank lines");
-    assert.ok(resized.height - resized.visualHeight <= 2, "no blank row remains below rendered math");
+    assert.ok(resized.height - resized.visualHeight - resized.padY <= 2, "no blank row remains below rendered math");
     assert.match(resized.source, /\n/);
+    // Clicking to edit while a pointer action is active and native source sizing
+    // under-estimates height must still expand the textarea to fit all raw TeX.
+    await page.evaluate(() => {
+      const { annotations, view, render, nodes } = boundsFixture;
+      const annotation = annotations.get("pdf-math");
+      annotation.comment = String.raw`$$\begin{pmatrix}a_{11}&a_{12}\\a_{21}&a_{22}\end{pmatrix}$$` + "\n"
+        + String.raw`$$\frac{\partial f}{\partial x} + \frac{\partial g}{\partial y} + \frac{\partial h}{\partial z}$$` + "\n"
+        + String.raw`$$\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}$$`;
+      annotation.position = { ...annotation.position, rects: [[30, 500, 260, 540]], rotation: 0 };
+      render(annotation);
+      const origAdjust = view.adjustTextAnnotationPosition;
+      view.adjustTextAnnotationPosition = a => ({ ...a.position, rects: [[30, 500, 260, 540]] });
+      view._origAdjust = origAdjust;
+      view.action = { type: "moveAndDrag", triggered: false, annotation };
+      const node = nodes.get("pdf-math");
+      node.focus();
+      const doc = node.ownerDocument;
+      doc.defaultView.addEventListener("pointerup", () => { view.action = null; }, { once: true });
+      doc.querySelector(".page").dispatchEvent(new doc.defaultView.PointerEvent("pointerup", { bubbles: true }));
+    });
+    await page.waitForFunction(() => {
+      const node = boundsFixture.nodes.get("pdf-math");
+      return node.clientHeight > 60 && node.scrollHeight <= node.clientHeight + 2;
+    }, undefined, { timeout: 1500 });
+    await page.evaluate(() => {
+      boundsFixture.view.adjustTextAnnotationPosition = boundsFixture.view._origAdjust;
+      boundsFixture.nodes.get("pdf-math").blur();
+    });
+    await page.waitForTimeout(80);
     // Read-only annotations and shutdown during a pending fit must not write.
     await page.evaluate(() => { boundsFixture.annotations.get("pdf-math").readOnly = true; });
     const before = await page.evaluate(() => boundsFixture.updates.length);

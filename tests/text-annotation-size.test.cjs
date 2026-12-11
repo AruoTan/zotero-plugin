@@ -8,8 +8,8 @@ const source = fs.readFileSync(path.join(__dirname, "../src/features/text-annota
 
 function harness(rotation = 0) {
   const scope = vm.createContext({});
-  // Expose the static factory only inside the test's private source copy.
-  vm.runInContext(source.replace("return { startup, shutdown };", "return { startup, shutdown, createBridge };"), scope);
+  // Expose internal helpers only inside the test's private source copy.
+  vm.runInContext(source.replace("return { startup, shutdown };", "return { startup, shutdown, createBridge, measure, ensureSourceHeight, session: () => session };"), scope);
   vm.runInContext(`
     var doc = {}, changes = [];
     var annotation = { id: "A", type: "text", comment: "$x$", color: "#000000", sortIndex: "00000|000000|00300",
@@ -130,4 +130,109 @@ test("unready native source measurements cannot save collapsed annotation rectan
   app.scope.view.adjustTextAnnotationPosition = () => ({ rects: [[30, 600, 550, 600]] });
   assert.equal(app.resize({ source: true }), false);
   assert.equal(app.scope.changes.length, 0);
+});
+
+test("measure includes box-sizing padding/border, constrains inner width, and avoids growth drift", () => {
+  const app = harness();
+  function runMeasure({ preview = false, preserveWidth = false, scale = 1, rectWidth = 300,
+    boundsWidth = 100, boundsHeight = 24, scrollWidth = boundsWidth,
+    computed = {} }) {
+    const probes = [];
+    const doc = {
+      defaultView: {
+        getComputedStyle: () => ({
+          boxSizing: "border-box", paddingLeft: "6px", paddingRight: "6px",
+          paddingTop: "4px", paddingBottom: "4px",
+          borderLeftWidth: "1px", borderRightWidth: "1px",
+          borderTopWidth: "1px", borderBottomWidth: "1px",
+          fontFamily: "ZoteroPluginHandwriting", fontSize: "14px", lineHeight: "normal",
+          direction: "ltr", letterSpacing: "normal", overflowWrap: "break-word", wordBreak: "normal",
+          ...computed,
+        }),
+      },
+      createElement: () => ({
+        style: { cssText: "" }, scrollWidth,
+        getBoundingClientRect: () => ({ width: boundsWidth, height: boundsHeight }),
+        remove() {},
+      }),
+      body: { appendChild(el) { probes.push(el); return el; } },
+    };
+    const previewEl = preview ? {
+      classList: { contains: name => name === "zotero-plugin-math-preview" },
+      getAttribute: attr => attr === "data-zotero-plugin-source-id" ? "A" : null,
+      firstElementChild: { cloneNode: () => doc.createElement("div") },
+    } : null;
+    const node = {
+      value: "$x^2$", ownerDocument: doc,
+      parentElement: { parentElement: { children: previewEl ? [previewEl] : [] } },
+    };
+    const annotation = { id: "A", position: { fontSize: 14, rects: [[0, 0, rectWidth, 60]] } };
+    const size = app.scope.ZoteroPluginTextAnnotationSize.measure(node, scale, annotation, preserveWidth);
+    return { size, probe: probes[0] };
+  }
+
+  // MathJax preview includes padding (12px X, 8px Y) but not textarea border.
+  const math = runMeasure({ preview: true, scale: 1, rectWidth: 300, boundsWidth: 100, boundsHeight: 24 });
+  assert.match(math.probe.style.cssText, /max-width:288px;/);
+  assert.equal(math.size.width, 114.5);
+  assert.equal(math.size.height, 33);
+
+  // Plain textarea includes both padding and border (14px X, 10px Y).
+  const plain = runMeasure({ preview: false, scale: 1, rectWidth: 300, boundsWidth: 100, boundsHeight: 24 });
+  assert.match(plain.probe.style.cssText, /max-width:286px;/);
+  assert.equal(plain.size.width, 116.5);
+  assert.equal(plain.size.height, 35);
+
+  // Manual resize constrains probe to innerWidth and preserves outer rectWidth.
+  const manual = runMeasure({ preview: true, preserveWidth: true, scale: 1, rectWidth: 200, boundsWidth: 188, boundsHeight: 48 });
+  assert.match(manual.probe.style.cssText, /width:188px;max-width:188px;/);
+  assert.equal(manual.size.width, 200);
+  assert.equal(manual.size.height, 57);
+
+  // Wrapped paragraphs near innerWidth never grow past rectWidth on blur.
+  const wrapped = runMeasure({ preview: true, scale: 1, rectWidth: 200, boundsWidth: 187.5, boundsHeight: 48 });
+  assert.equal(wrapped.size.width, 200);
+
+  // Low zoom keeps at least 2 CSS pixels of horizontal slack without drifting far in PDF points.
+  const zoomedOut = runMeasure({ preview: true, scale: 0.5, rectWidth: 300, boundsWidth: 50, boundsHeight: 12,
+    computed: { paddingLeft: "3px", paddingRight: "3px", paddingTop: "2px", paddingBottom: "2px" } });
+  assert.equal(zoomedOut.size.width, 116);
+  assert.ok(Math.abs(zoomedOut.size.width - math.size.width) < 3);
+});
+
+test("ensureSourceHeight expands focused overflowing textareas without altering width", () => {
+  const app = harness();
+  app.scope.Zotero = { Reader: { _readers: [], registerEventListener() {}, unregisterEventListener() {} },
+    Notifier: { registerObserver: () => 1, unregisterObserver() {} } };
+  app.scope.ZoteroPluginTextAnnotationSize.startup({ id: "test" });
+  const node = {
+    clientHeight: 60, scrollHeight: 260,
+    getAttribute: attr => attr === "data-id" ? "A" : null,
+  };
+  const doc = {
+    activeElement: node,
+    querySelectorAll: () => [node],
+    defaultView: {
+      getComputedStyle: () => ({ boxSizing: "border-box", borderTopWidth: "1px", borderBottomWidth: "1px" }),
+    },
+  };
+  node.ownerDocument = doc;
+  app.scope.doc = doc;
+  app.scope.view._iframeWindow.document = doc;
+  const state = {
+    session: app.scope.ZoteroPluginTextAnnotationSize.session(), closed: false,
+    documents: new Map([[doc, { sidebar: false }]]),
+    bridge: app.scope.bridge,
+  };
+  assert.equal(app.scope.ZoteroPluginTextAnnotationSize.ensureSourceHeight(state, "A"), true);
+  const rect = app.info().annotation.position.rects[0];
+  assert.equal(Math.round(rect[2] - rect[0]), 200, "width stays unchanged");
+  assert.equal(rect[3] - rect[1], 133, "height expands to (scrollHeight + borderY) / scale + extraY");
+  // Non-overflowing and unfocused textareas must not write.
+  node.scrollHeight = 60;
+  assert.equal(app.scope.ZoteroPluginTextAnnotationSize.ensureSourceHeight(state, "A"), false);
+  node.scrollHeight = 300;
+  doc.activeElement = null;
+  assert.equal(app.scope.ZoteroPluginTextAnnotationSize.ensureSourceHeight(state, "A"), false);
+  app.scope.ZoteroPluginTextAnnotationSize.shutdown();
 });

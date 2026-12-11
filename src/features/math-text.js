@@ -371,12 +371,15 @@ var ZoteroPluginMathText = (() => {
     item.preview.hidden = false;
     // Fit within Zotero's existing hit/resize rectangle without writing positions.
     item.content.style.transform = "";
-    const width = item.preview.clientWidth;
-    const height = item.preview.clientHeight;
+    const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+    const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+    const width = item.preview.clientWidth - padX;
+    const height = item.preview.clientHeight - padY;
     const contentWidth = item.content.scrollWidth;
     const contentHeight = item.content.scrollHeight;
     if (width > 0 && height > 0 && contentWidth > 0 && contentHeight > 0) {
-      const scale = Math.min(1, width / contentWidth, height / contentHeight);
+      const scale = contentWidth > width + 0.5 || contentHeight > height + 0.5
+        ? Math.min(1, width / contentWidth, height / contentHeight) : 1;
       item.content.style.transform = `scale(${scale})`;
     }
     node.setAttribute(MARKER, "");

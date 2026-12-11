@@ -343,3 +343,27 @@ test("DOM conversion failures retain source and do not retry until the annotatio
   assert.ok(preview(node));
   app.feature.shutdown();
 });
+
+test("PDF preview scaling subtracts padding and ignores subpixel differences", async () => {
+  const doc = documentMock(), node = annotation(doc, "$x$");
+  doc.defaultView.getComputedStyle = target => ({
+    fontFamily: "ZoteroPluginHandwriting", lineHeight: "normal",
+    padding: "4px 6px", paddingLeft: "6px", paddingRight: "6px", paddingTop: "4px", paddingBottom: "4px",
+    direction: target.dir || "ltr", textAlign: "start",
+  });
+  const app = harness([readerMock(doc)]);
+  app.start(); await flush();
+  const overlay = preview(node);
+  const content = overlay.children[0];
+  // Inner area is 188x32; 188.4x32.4 is within subpixel tolerance -> scale(1).
+  content.scrollWidth = 188.4;
+  content.scrollHeight = 32.4;
+  doc.observers[0].trigger(); await flush();
+  assert.equal(content.style.transform, "scale(1)");
+  // Overflowing inner height (64 vs 32) scales to 0.5 instead of 40/64.
+  content.scrollWidth = 188;
+  content.scrollHeight = 64;
+  doc.observers[0].trigger(); await flush();
+  assert.equal(content.style.transform, "scale(0.5)");
+  app.feature.shutdown();
+});
