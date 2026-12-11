@@ -367,3 +367,16 @@ test("PDF preview scaling subtracts padding and ignores subpixel differences", a
   assert.equal(content.style.transform, "scale(0.5)");
   app.feature.shutdown();
 });
+
+test("injected CSS scopes SVG rules to top-level formula SVGs so nested stretchy SVGs stay clipped", async () => {
+  const underbrace = engine.render(String.raw`\underbrace{(f_{target}(x) - y)^2}_{\text{值误差}}`, true);
+  assert.ok((underbrace.match(/<svg\b/g) || []).length > 1, "underbrace uses nested SVG extenders");
+  const doc = documentMock();
+  annotation(doc, "$$x$$");
+  const app = harness([readerMock(doc)]);
+  app.start(); await flush();
+  const css = doc.head.children[0].textContent;
+  assert.match(css, /:is\(\.zotero-plugin-math-display,\s*\.zotero-plugin-math-inline\)\s*>\s*svg/);
+  assert.doesNotMatch(css, /\.(?:zotero-plugin-math-preview|zotero-plugin-math-sidebar-preview|zotero-plugin-math-hover-preview)(?:\[[^\]]+\])?\s+svg\b/);
+  app.feature.shutdown();
+});

@@ -10,6 +10,7 @@ var ZoteroPluginMathText = (() => {
   const SIDEBAR_PREVIEW = "zotero-plugin-math-sidebar-preview";
   const SIDEBAR_LAYOUT = "data-zotero-plugin-math-layout";
   const HOVER_PREVIEW = "zotero-plugin-math-hover-preview";
+  const FORMULA_SVG = ":is(.zotero-plugin-math-display, .zotero-plugin-math-inline) > svg";
   const HOVER_DELAY = 600;
   const EVENTS = ["renderToolbar", "renderTextSelectionPopup"];
   const READERS = new Map();
@@ -443,7 +444,7 @@ var ZoteroPluginMathText = (() => {
       .zotero-plugin-math-content { transform-origin: top left; }
       .zotero-plugin-math-display { display: block; text-align: center; }
       .zotero-plugin-math-inline { display: inline-block; white-space: nowrap; }
-      .${PREVIEW} svg { max-width: none; overflow: visible; }
+      .${PREVIEW} ${FORMULA_SVG} { max-width: none; overflow: visible; }
       #annotationsView .editor[${SIDEBAR_MARKER}] { display: grid; }
       #annotationsView .editor > .content[${MARKER}] {
         grid-area: 1 / 1; opacity: 0; min-width: 0;
@@ -455,11 +456,11 @@ var ZoteroPluginMathText = (() => {
       }
       #annotationsView .expanded .${SIDEBAR_PREVIEW} { max-height: none; }
       #annotationsView .${SIDEBAR_PREVIEW}[hidden] { display: none !important; }
-      #annotationsView .${SIDEBAR_PREVIEW} svg { max-width: 100%; height: auto; }
+      #annotationsView .${SIDEBAR_PREVIEW} ${FORMULA_SVG} { max-width: 100%; height: auto; }
       #annotationsView .${SIDEBAR_PREVIEW}[${SIDEBAR_LAYOUT}] {
         position: relative; min-height: 0; max-height: none;
       }
-      #annotationsView .${SIDEBAR_PREVIEW}[${SIDEBAR_LAYOUT}] svg { max-width: none; }
+      #annotationsView .${SIDEBAR_PREVIEW}[${SIDEBAR_LAYOUT}] ${FORMULA_SVG} { max-width: none; }
       #annotationsView .editor[${SIDEBAR_MARKER}][${SIDEBAR_LAYOUT}] > .content[${MARKER}] {
         position: absolute; inset: 0; width: 100%; height: 100%; box-sizing: border-box;
       }
@@ -471,7 +472,7 @@ var ZoteroPluginMathText = (() => {
         box-shadow: 0 4px 18px rgba(0, 0, 0, .25);
         white-space: pre-wrap; overflow-wrap: anywhere;
       }
-      .${HOVER_PREVIEW} svg { max-width: none; height: auto; overflow: visible; }
+      .${HOVER_PREVIEW} ${FORMULA_SVG} { max-width: none; height: auto; overflow: visible; }
     `;
     doc.head.appendChild(style);
     entry.onEdit = event => {
