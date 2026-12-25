@@ -9,7 +9,7 @@ const source = fs.readFileSync(path.join(__dirname, "../src/features/text-annota
 function harness(rotation = 0) {
   const scope = vm.createContext({});
   // Expose internal helpers only inside the test's private source copy.
-  vm.runInContext(source.replace("return { startup, shutdown };", "return { startup, shutdown, createBridge, measure, ensureSourceHeight, session: () => session };"), scope);
+  vm.runInContext(source.replace("return { startup, shutdown };", "return { startup, shutdown, createBridge, measure, ensureSourceHeight, restoreEditWidth, session: () => session };"), scope);
   vm.runInContext(`
     var doc = {}, changes = [];
     var annotation = { id: "A", type: "text", comment: "$x$", color: "#000000", sortIndex: "00000|000000|00300",
@@ -235,4 +235,83 @@ test("ensureSourceHeight expands focused overflowing textareas without altering 
   doc.activeElement = null;
   assert.equal(app.scope.ZoteroPluginTextAnnotationSize.ensureSourceHeight(state, "A"), false);
   app.scope.ZoteroPluginTextAnnotationSize.shutdown();
+});
+
+test("restoreEditWidth restores pre-newline width when native input shrinks a focused box", () => {
+  const app = harness();
+  app.scope.Zotero = { Reader: { _readers: [], registerEventListener() {}, unregisterEventListener() {} },
+    Notifier: { registerObserver: () => 1, unregisterObserver() {} } };
+  app.scope.ZoteroPluginTextAnnotationSize.startup({ id: "test" });
+  const node = {
+    value: "这是一段测试文字\n",
+    getAttribute: attr => attr === "data-id" ? "A" : null,
+  };
+  const doc = {
+    activeElement: node,
+    querySelectorAll: () => [node],
+    createElement: () => ({
+      style: { cssText: "" },
+      getBoundingClientRect: () => ({ width: 200, height: 96 }),
+      remove() {},
+    }),
+    body: { appendChild(el) { return el; } },
+    defaultView: {
+      getComputedStyle: () => ({
+        boxSizing: "border-box", paddingLeft: "6px", paddingRight: "6px",
+        paddingTop: "4px", paddingBottom: "4px",
+        borderLeftWidth: "1px", borderRightWidth: "1px",
+        borderTopWidth: "1px", borderBottomWidth: "1px",
+        fontFamily: "ZoteroPluginHandwriting", fontSize: "14px", lineHeight: "normal",
+        direction: "ltr", overflowWrap: "break-word", wordBreak: "normal",
+      }),
+    },
+  };
+  node.ownerDocument = doc;
+  app.scope.doc = doc;
+  app.scope.view._iframeWindow.document = doc;
+  // Simulate native input shrinking rect width from 240pt down to 200pt after Enter.
+  const state = {
+    session: app.scope.ZoteroPluginTextAnnotationSize.session(), closed: false,
+    documents: new Map([[doc, { sidebar: false }]]),
+    bridge: app.scope.bridge,
+    editMinWidth: new Map([["A", 240]]),
+  };
+  assert.equal(app.scope.ZoteroPluginTextAnnotationSize.restoreEditWidth(state, "A"), true);
+  const rect = app.info().annotation.position.rects[0];
+  assert.equal(Math.round(rect[2] - rect[0]), 240, "width is restored to pre-newline width");
+  // Already at minWidth -> no further writes.
+  assert.equal(app.scope.ZoteroPluginTextAnnotationSize.restoreEditWidth(state, "A"), false);
+  app.scope.ZoteroPluginTextAnnotationSize.shutdown();
+});
+
+test("adjustTextAnnotationPosition wrapper prevents width shrinking on multiline comments and restores cleanly", () => {
+  const app = harness();
+  const calls = [];
+  const original = (a, opts) => {
+    calls.push(opts);
+    const r = a.position.rects[0];
+    if (opts?.adjustSingleLineWidth === false) {
+      return { ...a.position, rects: [[r[0], r[1] - 20, r[2], r[3]]] };
+    }
+    // Simulate native shrinking width from 200 to 170 on newline.
+    return { ...a.position, rects: [[r[0], r[1] - 20, r[0] + 170, r[3]]] };
+  };
+  app.scope.view.adjustTextAnnotationPosition = original;
+  app.scope.bridge = app.scope.ZoteroPluginTextAnnotationSize.createBridge(app.scope.internal);
+  assert.notEqual(app.scope.view.adjustTextAnnotationPosition, original);
+
+  // Single-line comments keep native shrinking behavior.
+  const single = app.scope.view.adjustTextAnnotationPosition(
+    { ...app.scope.annotation, comment: "short" }, { adjustSingleLineWidth: true });
+  assert.equal(single.rects[0][2] - single.rects[0][0], 170);
+
+  // Multiline comments re-run with adjustSingleLineWidth: false to preserve oldWidth (200).
+  const multi = app.scope.view.adjustTextAnnotationPosition(
+    { ...app.scope.annotation, comment: "这是一段测试文字\n" }, { adjustSingleLineWidth: true });
+  assert.equal(multi.rects[0][2] - multi.rects[0][0], 200);
+  assert.equal(calls.at(-1).adjustSingleLineWidth, false);
+
+  // Restoring bridge restores the original method descriptor.
+  app.scope.bridge.restore();
+  assert.equal(app.scope.view.adjustTextAnnotationPosition, original);
 });

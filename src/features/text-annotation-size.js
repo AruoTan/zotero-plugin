@@ -10,13 +10,83 @@ var ZoteroPluginTextAnnotationSize = (() => {
   // All annotation arrays and objects sent to the native manager stay in the
   // reader realm. The bootstrap exchanges only JSON strings and DOM documents.
   function createBridge(internal) {
+    const patches = new Map();
+    let enabled = true;
+
+    function views() {
+      const list = [];
+      for (const wrapper of [internal._primaryView, internal._secondaryView]) {
+        const view = wrapper?._view || wrapper;
+        if (view) list.push(view);
+      }
+      return list;
+    }
+
+    function restoreView(view, patch) {
+      if (view.adjustTextAnnotationPosition !== patch.wrapper) return;
+      if (patch.descriptor) Object.defineProperty(view, "adjustTextAnnotationPosition", patch.descriptor);
+      else delete view.adjustTextAnnotationPosition;
+    }
+
+    function patchViews() {
+      if (!enabled) return;
+      const current = new Set(views());
+      for (const [oldView, patch] of patches) {
+        if (!current.has(oldView)) {
+          restoreView(oldView, patch);
+          patches.delete(oldView);
+        }
+      }
+      for (const view of current) {
+        if (patches.has(view) || typeof view.adjustTextAnnotationPosition !== "function") continue;
+        const original = view.adjustTextAnnotationPosition;
+        const descriptor = Object.getOwnPropertyDescriptor(view, "adjustTextAnnotationPosition");
+        const wrapper = function (annotation, options, ...rest) {
+          const result = original.call(this, annotation, options, ...rest);
+          if (!enabled || !annotation || annotation.type !== "text") return result;
+          const oldRect = annotation.position?.rects?.[0];
+          const newRect = result?.rects?.[0];
+          if (!oldRect || !newRect) return result;
+          const oldWidth = oldRect[2] - oldRect[0];
+          const newWidth = newRect[2] - newRect[0];
+          // Prevent native newline transitions from shrinking box width and
+          // squeezing the trailing 1-2 characters onto a visual wrapped line.
+          if (typeof annotation.comment === "string" && annotation.comment.includes("\n")
+              && oldWidth > 0 && newWidth > 0 && newWidth < oldWidth - 0.25) {
+            const fallback = original.call(this, annotation, {
+              ...(options || {}),
+              adjustSingleLineWidth: false,
+            }, ...rest);
+            const fbRect = fallback?.rects?.[0];
+            if (fbRect && fbRect[2] - fbRect[0] >= oldWidth - 0.25 && fbRect[3] > fbRect[1]) {
+              return fallback;
+            }
+            const next = JSON.parse(JSON.stringify(result));
+            const height = newRect[3] - newRect[1];
+            const angle = (next.rotation || 0) * Math.PI / 180;
+            const cos = Math.cos(angle), sin = Math.sin(angle);
+            const cx = (newRect[0] + newRect[2] + cos * (oldWidth - newWidth)) / 2;
+            const cy = (newRect[1] + newRect[3] + sin * (oldWidth - newWidth)) / 2;
+            next.rects = [[cx - oldWidth / 2, cy - height / 2, cx + oldWidth / 2, cy + height / 2]
+              .map(value => Math.round(value * 1000) / 1000)];
+            return next;
+          }
+          return result;
+        };
+        Object.defineProperty(view, "adjustTextAnnotationPosition", {
+          configurable: true, enumerable: descriptor?.enumerable ?? false,
+          writable: true, value: wrapper,
+        });
+        patches.set(view, { descriptor, wrapper });
+      }
+    }
+
     function find(id, doc) {
       const manager = internal._annotationManager;
       const annotation = manager?._getAnnotationByID?.(id);
       if (!annotation || annotation.type !== "text" || annotation.readOnly
           || manager._readOnly || internal._state?.readOnly) return null;
-      for (const wrapper of [internal._primaryView, internal._secondaryView]) {
-        const view = wrapper?._view || wrapper;
+      for (const view of views()) {
         if (view?._iframeWindow?.document !== doc || view._readOnly || view.action) continue;
         const page = view.getPageByIndex?.(annotation.position.pageIndex)?.originalPage;
         if (page?.viewport?.scale > 0) return { manager, annotation, view, page };
@@ -24,10 +94,16 @@ var ZoteroPluginTextAnnotationSize = (() => {
       return null;
     }
 
+    patchViews();
     return {
+      sync() { patchViews(); },
+      restore() {
+        enabled = false;
+        for (const [view, patch] of patches) restoreView(view, patch);
+        patches.clear();
+      },
       resizing(doc) {
-        for (const wrapper of [internal._primaryView, internal._secondaryView]) {
-          const view = wrapper?._view || wrapper;
+        for (const view of views()) {
           const action = view?.action;
           if (view?._iframeWindow?.document === doc && action?.type === "resize"
               && action.triggered && action.annotation?.type === "text") return action.annotation.id;
@@ -162,6 +238,69 @@ var ZoteroPluginTextAnnotationSize = (() => {
     }
   }
 
+  function measureRawHeight(node, scale, annotation, targetWidth) {
+    const doc = node.ownerDocument;
+    const style = doc.defaultView.getComputedStyle(node);
+    const padX = px(style.paddingLeft) + px(style.paddingRight);
+    const padY = px(style.paddingTop) + px(style.paddingBottom);
+    const borderX = px(style.borderLeftWidth) + px(style.borderRightWidth);
+    const borderY = px(style.borderTopWidth) + px(style.borderBottomWidth);
+    const insetX = style.boxSizing !== "content-box" ? padX + borderX : 0;
+    const insetY = style.boxSizing !== "content-box" ? padY + borderY : 0;
+    const innerWidth = Math.max(1, targetWidth * scale - insetX);
+    const probe = doc.createElement("div");
+    const value = node.value || "";
+    probe.textContent = value.endsWith("\n") ? value + "\u200b" : value;
+    probe.style.cssText = `position:absolute;visibility:hidden;pointer-events:none;left:0;top:0;
+      display:inline-block;box-sizing:content-box;width:${innerWidth}px;max-width:${innerWidth}px;
+      height:auto;min-width:0;min-height:0;margin:0;padding:0;border:0;transform:none;
+      white-space:pre-wrap;overflow-wrap:${style.overflowWrap || "break-word"};
+      word-break:${style.wordBreak || "normal"};`;
+    for (const property of STYLE_PROPERTIES) {
+      if (style[property]) probe.style[property] = style[property];
+    }
+    doc.body.appendChild(probe);
+    try {
+      const bounds = probe.getBoundingClientRect();
+      if (!(bounds.height > 0)) return null;
+      return Math.max(annotation.position.fontSize,
+        (bounds.height + insetY) / scale + Math.max(2, 2 / scale));
+    } finally {
+      probe.remove();
+    }
+  }
+
+  function restoreEditWidth(state, id) {
+    if (!active(state)) return false;
+    const minWidth = state.editMinWidth.get(id);
+    if (!(minWidth > 0)) return false;
+    const node = pdfNode(state, id);
+    if (!node || node.ownerDocument.activeElement !== node) return false;
+    const serialized = state.bridge.get(id, node.ownerDocument);
+    if (!serialized) return false;
+    const { annotation, scale } = JSON.parse(serialized);
+    const rect = annotation.position.rects[0];
+    const rectWidth = rect[2] - rect[0], rectHeight = rect[3] - rect[1];
+    if (rectWidth >= minWidth - 0.25) {
+      if (rectWidth > minWidth) state.editMinWidth.set(id, rectWidth);
+      return false;
+    }
+    const height = measureRawHeight(node, scale, annotation, minWidth) || rectHeight;
+    return state.bridge.resize(JSON.stringify({ id, comment: annotation.comment,
+      position: JSON.stringify(annotation.position), source: false,
+      width: minWidth, height }), node.ownerDocument);
+  }
+
+  function recordEditWidth(state, id, doc, node) {
+    const serialized = state.bridge.get(id, doc);
+    if (!serialized) return;
+    const { annotation, scale } = JSON.parse(serialized);
+    const rect = annotation.position.rects[0];
+    const domWidth = node?.offsetWidth > 0 && scale > 0 ? node.offsetWidth / scale : 0;
+    const width = Math.max(rect[2] - rect[0], domWidth);
+    if (width > 0) state.editMinWidth.set(id, Math.max(state.editMinWidth.get(id) || 0, width));
+  }
+
   function clearTimer(state, id) {
     if (state.timers.has(id)) state.window.clearTimeout(state.timers.get(id));
     state.timers.delete(id);
@@ -242,11 +381,15 @@ var ZoteroPluginTextAnnotationSize = (() => {
     if (!entry) return;
     state.documents.delete(doc);
     for (const type of ["focusin", "focusout"]) doc.removeEventListener(type, entry.onEdit, true);
+    if (entry.onInputGuard) {
+      for (const type of ["keydown", "beforeinput", "input"]) doc.removeEventListener(type, entry.onInputGuard, true);
+    }
     if (entry.onPointerUp) doc.removeEventListener("pointerup", entry.onPointerUp, true);
   }
 
   function scan(state) {
     if (!active(state)) return;
+    try { state.bridge.sync(); } catch (error) { report(error); }
     const documents = new Set([state.document]);
     for (const iframe of state.document.querySelectorAll("iframe")) {
       if (!iframe.getAttribute("src")?.includes("pdf/web/viewer.html")) continue;
@@ -270,6 +413,7 @@ var ZoteroPluginTextAnnotationSize = (() => {
         if (!id) return;
         if (event.type === "focusin") {
           clearTimer(state, id);
+          state.editMinWidth.delete(id);
           let expanded = false;
           try { expanded = !!resize(state, id, true); } catch (error) { report(error); }
           if (expanded) state.pendingSource.delete(id);
@@ -277,18 +421,50 @@ var ZoteroPluginTextAnnotationSize = (() => {
           if (!sidebar) scheduleSourceFit(state, id);
         } else {
           state.pendingSource.delete(id);
+          state.editMinWidth.delete(id);
           scheduleFit(state, id);
         }
       };
       for (const type of ["focusin", "focusout"]) doc.addEventListener(type, entry.onEdit, true);
       if (!sidebar) {
+        entry.onInputGuard = event => {
+          const node = event.target.closest?.(PDF_SELECTOR);
+          if (!node) return;
+          const id = node.getAttribute("data-id");
+          if (!id) return;
+          try {
+            if (event.type === "keydown") {
+              if (event.key === "Enter") recordEditWidth(state, id, doc, node);
+            } else if (event.type === "beforeinput") {
+              if (event.inputType === "insertLineBreak" || event.inputType === "insertParagraph"
+                  || event.data?.includes("\n")) {
+                recordEditWidth(state, id, doc, node);
+              }
+            } else if (event.type === "input" && state.editMinWidth.has(id)) {
+              // Run right after native/React input handling so any width shrink
+              // triggered by inserting a newline is undone before paint.
+              void Promise.resolve().then(() => {
+                try {
+                  if (!restoreEditWidth(state, id) && active(state) && state.editMinWidth.has(id)) {
+                    doc.defaultView.requestAnimationFrame(() => {
+                      try { restoreEditWidth(state, id); } catch (error) { report(error); }
+                    });
+                  }
+                } catch (error) { report(error); }
+              });
+            }
+          } catch (error) { report(error); }
+        };
+        for (const type of ["keydown", "beforeinput", "input"]) doc.addEventListener(type, entry.onInputGuard, true);
         entry.onPointerUp = () => {
           try {
             // Observe before the native window pointerup handler commits the
             // source-measured resize, then fit its final rendered height.
             const id = state.bridge.resizing(doc);
-            if (id) scheduleFit(state, id, true);
-            else if (doc.activeElement?.matches?.(PDF_SELECTOR)) {
+            if (id) {
+              state.editMinWidth.delete(id);
+              scheduleFit(state, id, true);
+            } else if (doc.activeElement?.matches?.(PDF_SELECTOR)) {
               const activeId = doc.activeElement.getAttribute("data-id");
               if (activeId && state.pendingSource.has(activeId)) scheduleSourceFit(state, activeId);
             }
@@ -310,12 +486,15 @@ var ZoteroPluginTextAnnotationSize = (() => {
     for (const timer of state.timers.values()) state.window.clearTimeout(timer);
     state.timers.clear();
     state.pendingSource.clear();
+    state.editMinWidth.clear();
+    try { state.bridge?.restore(); } catch (error) { report(error); }
     for (const doc of state.documents.keys()) removeDocument(state, doc);
   }
 
   async function attach(reader) {
     if (!session || reader?._type !== "pdf" || READERS.has(reader)) return;
-    const state = { reader, session, closed: false, documents: new Map(), timers: new Map(), pendingSource: new Set() };
+    const state = { reader, session, closed: false, documents: new Map(), timers: new Map(),
+      pendingSource: new Set(), editMinWidth: new Map() };
     READERS.set(reader, state);
     try {
       await reader._initPromise;

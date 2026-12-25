@@ -429,6 +429,40 @@ async function check(browser) {
       boundsFixture.nodes.get("pdf-math").blur();
     });
     await page.waitForTimeout(80);
+    // Pressing Enter while editing must not let native input shrink box width.
+    await page.evaluate(() => {
+      const { annotations, render, manager, nodes } = boundsFixture;
+      const annotation = annotations.get("pdf-plain");
+      annotation.comment = "这是一段测试换行文字";
+      annotation.position = { ...annotation.position, rects: [[30, 420, 270, 460]], rotation: 0 };
+      render(annotation);
+      const node = nodes.get("pdf-plain");
+      node.focus();
+      const doc = node.ownerDocument;
+      node.dispatchEvent(new doc.defaultView.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      node.value = "这是一段测试换行文字\n";
+      annotation.comment = node.value;
+      // Simulate Zotero shrinking single-line width when a newline is inserted.
+      node.addEventListener("input", () => {
+        manager.updateAnnotations([{ id: annotation.id, sortIndex: annotation.sortIndex,
+          position: { ...annotation.position, rects: [[30, 390, 220, 460]] } }]);
+      }, { once: true });
+      node.dispatchEvent(new doc.defaultView.Event("input", { bubbles: true }));
+    });
+    await page.waitForFunction(() => {
+      const rect = boundsFixture.annotations.get("pdf-plain").position.rects[0];
+      return Math.round(rect[2] - rect[0]) >= 240;
+    }, undefined, { timeout: 1500 });
+    await page.evaluate(() => { boundsFixture.nodes.get("pdf-plain").blur(); });
+    await page.waitForTimeout(80);
+    // Wrapped view.adjustTextAnnotationPosition must also preserve width on newline directly.
+    assert.equal(await page.evaluate(() => {
+      const a = boundsFixture.annotations.get("pdf-plain");
+      const pos = boundsFixture.view.adjustTextAnnotationPosition(
+        { ...a, comment: "line 1\n", position: { ...a.position, rects: [[30, 400, 270, 440]] } },
+        { adjustSingleLineWidth: true });
+      return pos.rects[0][2] - pos.rects[0][0] >= 240;
+    }), true, "adjustTextAnnotationPosition preserves width when newline is present");
     // Read-only annotations and shutdown during a pending fit must not write.
     await page.evaluate(() => { boundsFixture.annotations.get("pdf-math").readOnly = true; });
     const before = await page.evaluate(() => boundsFixture.updates.length);
